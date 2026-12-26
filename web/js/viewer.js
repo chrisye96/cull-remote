@@ -11,6 +11,7 @@ import { HD_QUERY, previewSize } from './quality.js';
 import { maybeAutoCache } from './autocache.js';
 import { initGrid, renderGrid, revealInGrid } from './grid.js';
 import { buildMarkMenu, filterSign } from './markmenu.js';
+import { FIT, isZoomed, clampView, pinchView, settleView, carryView, visibleBox } from './zoom.js';
 
 const SWIPE_MIN_DX = 50;
 const SWIPE_CLICK_GUARD_MS = 400;
@@ -18,6 +19,7 @@ const REFRESH_MS = 5000;
 const PULL_FOLLOW = 0.35; // The photo moves this fraction of the finger's vertical travel.
 const SWAP_GRACE_MS = 150; // How long the photo on screen may stay while the next one loads.
 const PULL_MAX_PX = 200; // Far enough that a pull across a phone screen never reaches it.
+const PAN_MIN_PX = 10; // A finger that moves less on a zoomed photo is a tap.
 const LAST_PHOTO_CAP = 100; // Folders whose last viewed photo is remembered on this device.
 
 let all = [];
@@ -40,6 +42,8 @@ const lastPhoto = readObject('lastPhoto');
 // Where the photo last on screen sat in the stage. Tap zones are measured against it, and it
 // is kept while the next photo loads so that quick taps keep meaning the same thing.
 let photoBox = { left: 0, width: 0 };
+let view = FIT; // How far the photo is zoomed in. It is kept from one photo to the next.
+let zoomBox = null; // The fitted box `view` was measured in.
 
 // Pull Lightroom's current marks for the open source and merge them into the snapshot.
 // The timer is throttled by nextRefreshAt so a slow Lightroom is not kept busy; force skips that.
@@ -191,17 +195,43 @@ function loadPhoto(url, src = url) {
   next.decode().then(() => {
     if (img.dataset.url !== url) return; // Another photo was asked for meanwhile.
     settleSwap();
+    sharpUrl = null;
     img.src = src;
     img.classList.remove('loading');
     failedUrl = null;
     shown = next;
     render();
     warmNeighbours();
+    sharpen();
   }, () => {
     if (img.dataset.url !== url) return;
     settleSwap();
     failedUrl = url;
     render();
+  });
+}
+
+// A zoomed photo needs more pixels than a phone's standard preview has. The high-quality one
+// takes its place once it is ready; without a connection the photo stays as it is.
+let sharpUrl = null; // The high-quality preview asked for last.
+
+function sharpen() {
+  const photo = list[index];
+  const img = $('photo');
+  if (!photo || !isZoomed(view) || previewSize() === 'hd') return;
+  const { url } = img.dataset;
+  // Not while the next photo is still loading: loadPhoto calls again once it shows.
+  if (hideTimer || failedUrl || url !== previewUrl(photo.id, previewSize())) return;
+  const sharp = previewUrl(photo.id, 'hd');
+  if (sharpUrl === sharp) return;
+  sharpUrl = sharp;
+  const next = new Image();
+  next.src = sharp;
+  next.decode().then(() => {
+    // The photo keeps its own URL as its name, so nothing else takes this for another photo.
+    if (img.dataset.url === url && !hideTimer) img.src = sharp;
+  }, () => {
+    if (sharpUrl === sharp) sharpUrl = null; // The next touch asks again.
   });
 }
 
@@ -356,17 +386,52 @@ function announce(text) {
   $('live').textContent = text;
 }
 
-// Pin the corner overlays to the photo's displayed box. offset* ignores the swipe transform.
+// Move the photo to where the zoom puts it, plus a swipe or a pull that is under way.
+function drawPhoto({ dx = 0, dy = 0, animate = false } = {}) {
+  const img = $('photo');
+  const { scale } = view;
+  // Whole pixels, so a zoomed photo at rest is not drawn between two of them.
+  const x = Math.round(view.x + dx);
+  const y = Math.round(view.y + dy);
+  img.style.transition = animate ? 'transform .18s ease-out' : 'none';
+  img.style.transform = x || y || scale !== 1 ? `translate(${x}px, ${y}px) scale(${scale})` : '';
+}
+
+// Pin the corner overlays to the part of the photo that shows. offset* ignores transforms,
+// so it gives the fitted box; the zoom is added here.
 function placeOverlays() {
   const img = $('photo');
   const stage = $('stage');
   const visible = !img.hidden && img.offsetWidth > 0;
-  if (visible) photoBox = { left: img.offsetLeft, width: img.offsetWidth };
-  const padLeft = parseFloat(getComputedStyle(stage).paddingLeft) || 0; // Landscape safe-area inset.
-  stage.style.setProperty('--img-left', `${visible ? img.offsetLeft : padLeft}px`);
-  stage.style.setProperty('--img-top', `${visible ? img.offsetTop : 0}px`);
-  stage.style.setProperty('--img-width', `${visible ? img.offsetWidth : stage.clientWidth - padLeft}px`);
-  stage.style.setProperty('--img-bottom', `${visible ? stage.clientHeight - img.offsetTop - img.offsetHeight : 0}px`);
+  const style = getComputedStyle(stage); // Its padding is the landscape safe-area inset.
+  const padLeft = parseFloat(style.paddingLeft) || 0;
+  const roomWidth = stage.clientWidth - padLeft - (parseFloat(style.paddingRight) || 0);
+  let box = { left: padLeft, top: 0, width: stage.clientWidth - padLeft, height: stage.clientHeight };
+  if (visible) {
+    const fitted = { left: img.offsetLeft, top: img.offsetTop, width: img.offsetWidth, height: img.offsetHeight, frameWidth: roomWidth, frameHeight: stage.clientHeight };
+    const moved = zoomBox && Object.keys(fitted).some((key) => fitted[key] !== zoomBox[key]);
+    if (moved && view !== FIT) {
+      view = carryView(view, zoomBox, fitted);
+      drawPhoto();
+    }
+    zoomBox = fitted;
+    box = visibleBox(view, fitted);
+    photoBox = { left: box.left, width: box.width };
+  }
+  stage.style.setProperty('--img-left', `${box.left}px`);
+  stage.style.setProperty('--img-top', `${box.top}px`);
+  stage.style.setProperty('--img-width', `${box.width}px`);
+  stage.style.setProperty('--img-bottom', `${stage.clientHeight - box.top - box.height}px`);
+  const zoomed = visible && isZoomed(view);
+  stage.classList.toggle('zoomed', zoomed);
+  $('zoom-reset').hidden = !zoomed;
+  if (zoomed) $('zoom-scale').textContent = `${view.scale.toFixed(1)}×`;
+}
+
+function setView(next, animate = false) {
+  view = next;
+  drawPhoto({ animate });
+  placeOverlays();
 }
 
 function render() {
@@ -419,6 +484,7 @@ function render() {
 
 function setGrid(open) {
   gridOpen = open;
+  if (open) setView(FIT); // A photo picked from the grid opens whole.
   showError('');
   render();
   if (open) revealInGrid();
@@ -529,10 +595,42 @@ export function initViewer(onBack) {
   let slideTimer = null;
   let pendingSlide = null; // { delta, seq, from } of the slide-out that has not completed yet.
 
-  function setOffset(px, animate = false, py = 0) {
-    const img = $('photo');
-    img.style.transition = animate ? 'transform .18s ease-out' : 'none';
-    img.style.transform = px || py ? `translate(${px}px, ${py}px)` : '';
+  let pinch = null; // { from, view }: where two fingers started and the view they started from.
+  let pan = null; // { x, y, view, moved }: one finger on a zoomed photo.
+
+  const setOffset = (dx, animate = false, dy = 0) => drawPhoto({ dx, dy, animate });
+
+  const stageTouches = (event) => [...event.touches].filter((touch) => stage.contains(touch.target));
+
+  // The point halfway between two fingers, from the fitted photo's centre, and their distance.
+  function fingers([a, b]) {
+    const at = stage.getBoundingClientRect();
+    return {
+      x: (a.clientX + b.clientX) / 2 - at.left - zoomBox.left - zoomBox.width / 2,
+      y: (a.clientY + b.clientY) / 2 - at.top - zoomBox.top - zoomBox.height / 2,
+      spread: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+    };
+  }
+
+  // Two fingers zoom, one moves a zoomed photo. Called whenever a finger lands or lifts, so
+  // the photo never jumps when the count changes. Returns false when neither applies and the
+  // touch is left to swipes and flags.
+  function followFingers(event) {
+    const touches = stageTouches(event);
+    const ready = Boolean(list[index]) && !$('photo').hidden && zoomBox !== null;
+    pinch = ready && touches.length > 1 ? { from: fingers(touches), view } : null;
+    pan = ready && touches.length === 1 && isZoomed(view) ? { x: touches[0].clientX, y: touches[0].clientY, view, moved: false } : null;
+    stage.classList.toggle('zooming', Boolean(pinch || pan));
+    return Boolean(pinch || pan);
+  }
+
+  // Only while the fingers are off the photo is it redrawn sharp, see .zooming in the styles.
+  function endZoom() {
+    pinch = null;
+    pan = null;
+    stage.classList.remove('zooming');
+    const rest = settleView(view);
+    if (rest !== view) setView(rest, true);
   }
 
   // Finish a step that is still sliding out so a quick second flick does not lose it.
@@ -618,8 +716,8 @@ export function initViewer(onBack) {
 
   stage.addEventListener('touchstart', (event) => {
     completeSlide();
-    if (event.touches.length > 1) {
-      // A second finger makes this a multi-touch gesture, never a swipe or a flag.
+    if (followFingers(event) || event.touches.length > 1) {
+      // Zooming or moving a zoomed photo; a second finger is never a swipe or a flag either.
       start = null;
       dragging = false;
       hidePull();
@@ -632,6 +730,19 @@ export function initViewer(onBack) {
   }, { passive: true });
 
   stage.addEventListener('touchmove', (event) => {
+    if (pinch) {
+      setView(pinchView(pinch.view, zoomBox, pinch.from, fingers(stageTouches(event))));
+      return;
+    }
+    if (pan) {
+      const { clientX, clientY } = stageTouches(event)[0];
+      if (!pan.moved) {
+        if (Math.hypot(clientX - pan.x, clientY - pan.y) < PAN_MIN_PX) return;
+        Object.assign(pan, { x: clientX, y: clientY, moved: true }); // From here, so it does not jump.
+      }
+      setView(clampView({ ...pan.view, x: pan.view.x + clientX - pan.x, y: pan.view.y + clientY - pan.y }, zoomBox));
+      return;
+    }
     if (!start) return;
     const touch = event.touches[0];
     const dx = touch.clientX - start.x;
@@ -647,6 +758,13 @@ export function initViewer(onBack) {
   }, { passive: true });
 
   stage.addEventListener('touchend', (event) => {
+    if (pinch || pan) {
+      if (pinch || pan.moved) lastSwipeAt = Date.now();
+      // The finger that stays goes on moving the photo, unless the pinch ended at its full size.
+      if (!followFingers(event)) endZoom();
+      sharpen();
+      return;
+    }
     if (event.touches.length > 0) {
       start = null; // Another finger is still down; this is not a single-finger gesture.
       dragging = false;
@@ -693,6 +811,11 @@ export function initViewer(onBack) {
     dragging = false;
     hidePull();
     setOffset(0, true);
+    endZoom();
+  });
+  $('zoom-reset').addEventListener('click', (event) => {
+    event.stopPropagation(); // It lies on the photo; the tap is not meant for that.
+    setView(FIT, true);
   });
   // Tap the left or right edge to step. Tap the wide middle to retry a failed preview,
   // or otherwise to hide or show the mark pill and the filename tag.
@@ -742,6 +865,7 @@ export async function openViewer(nextSource) {
   failedUrl = null;
   gridOpen = false;
   photoBox = { left: 0, width: 0 };
+  setView(FIT);
   $('stage').classList.remove('overlays-off');
   // The last folder's photo must not stand in for this one while its list loads.
   delete $('photo').dataset.url;
