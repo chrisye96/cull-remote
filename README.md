@@ -46,6 +46,8 @@ The same address works at home and away. At home Tailscale connects directly ove
 | Swipe left or right, or tap the left or right side of the photo | Move between photos |
 | Swipe up | Pick |
 | Swipe down | Reject |
+| Pinch with two fingers | Zoom in, up to four times; one finger then moves the photo |
+| Tap the "2.4× ✕" tag in the corner, or pinch all the way in | Show the whole photo again |
 | Tap a flag, a star or a colour | Set it; tap an active one again to clear it |
 | Tap the middle of the photo (the central half) | Hide or show everything laid over the photo: the mark pill, the filename tag and the photo info |
 | Tap the photo info panel | Fold it down to an icon; tap the icon to open it again |
@@ -56,6 +58,7 @@ The same address works at home and away. At home Tailscale connects directly ove
 - The tap areas follow the photo. Beside a narrow photo, or on its outer part, a tap turns the page; the central half of the photo itself hides or shows the overlays
 - While you drag up or down, the photo follows your finger and a hint shows what releasing will do. Let go early and nothing happens
 - A gesture never clears a flag: repeating it on a photo that already has that flag just moves on
+- While a photo is zoomed in, swipes move it instead of turning the page or setting a flag. Taps on either side and the buttons work as usual, and the next photo opens at the same zoom and position, so a burst can be compared at one spot
 - Pick and reject jump to the next photo; stars and labels stay on the current one. Settings can make every mark advance, or none
 - Switching the filter keeps you on the current photo when it is in the new list
 - A folder or collection with no unmarked photos left opens on "All", whatever the setting says. This is what you want from a smart collection of rated photos, for instance one you build in Lightroom to pick a portfolio from the whole catalog
@@ -179,6 +182,7 @@ The page is published to your own devices with `tailscale serve` over HTTPS. It 
 - Only Lightroom's five default colour labels are recognised. Photos labelled through a custom label set appear unmarked, and tapping a colour replaces that label
 - When Lightroom is busy a mark stays queued and is retried. This path is covered by automated tests only: in practice dialogs such as Preferences and Export did not block writes, so it could not be reproduced by hand
 - The histogram is counted from the preview on screen, not from the raw file, and from a reduced copy of it, so a handful of clipped pixels may not show
+- Zooming in shows the high-quality preview, not the original file, so it is less than a true 100% view. With standard quality chosen it is fetched when you zoom in; offline, a photo cached in standard quality stays at that quality
 - A folder cached for offline use by an earlier version shows no exposure or lens details until it has been opened once with a connection
 - Grid thumbnails come from Lightroom larger than asked for, about 60 KB each, which adds up on mobile data
 
