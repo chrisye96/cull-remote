@@ -29,6 +29,7 @@ const SHELL = [
   '/js/sync.js',
   '/js/tree.js',
   '/js/viewer.js',
+  '/js/zoom.js',
 ];
 
 self.addEventListener('install', (event) => {
