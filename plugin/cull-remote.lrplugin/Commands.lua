@@ -7,6 +7,16 @@ local PREVIEW_TIMEOUT_SECONDS = 20
 
 local Commands = {}
 
+-- getChildren sometimes returns nothing at all instead of an empty table, for instance on the
+-- pseudo-folder Lightroom makes for photos synced from the cloud. A real folder answers once it
+-- is looked up again by its path; anything else counts as having no subfolders.
+local function childrenOf(folder)
+  local children = folder:getChildren()
+  if children then return children end
+  local again = LrApplication.activeCatalog():getFolderByPath(folder:getPath())
+  return again and again:getChildren() or {}
+end
+
 -- ponytail: counts photos per source by materialising them. Fine for hundreds of
 -- folders; cache the tree on the server if listing ever feels slow.
 local function addFolder(out, folder, depth)
@@ -17,7 +27,7 @@ local function addFolder(out, folder, depth)
     depth = depth,
     count = #folder:getPhotos(false),
   }
-  for _, child in ipairs(folder:getChildren()) do
+  for _, child in ipairs(childrenOf(folder)) do
     addFolder(out, child, depth + 1)
   end
 end
