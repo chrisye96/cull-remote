@@ -15,6 +15,8 @@ import { FIT, isZoomed, clampView, pinchView, settleView, carryView, visibleBox 
 
 const SWIPE_MIN_DX = 50;
 const SWIPE_CLICK_GUARD_MS = 400;
+const SLIDE_MS = 200; // As long as the .settling transition in the styles.
+const SLIDE_GAP_PX = 16; // Between two photos that slide side by side.
 const REFRESH_MS = 5000;
 const PULL_FOLLOW = 0.35; // The photo moves this fraction of the finger's vertical travel.
 const SWAP_GRACE_MS = 150; // How long the photo on screen may stay while the next one loads.
@@ -173,31 +175,33 @@ function setFilter(next) {
 
 let shown = null; // The decoded image now on screen; the histogram is counted from it.
 let hideTimer = null; // Runs while a photo that was asked for is not on screen yet.
+let held = false; // A flagged photo stays where the pull left it until the next one replaces it.
+const decoded = new WeakMap(); // The decoded image behind #photo and #spare, once there is one.
 
 function settleSwap() {
   clearTimeout(hideTimer);
   hideTimer = null;
+  if (held) drawPhoto();
+  held = false;
 }
 
-// Load `src` off screen and put it on screen once it can be painted. Until then the photo
-// already there stays, so two cached photos follow each other with no blank between them,
-// which is what flipping back and forth to compare needs. The old photo would otherwise sit
-// under the next one's name and marks, so it is hidden once the wait passes SWAP_GRACE_MS.
-// The wait is counted from the first photo asked for, not restarted by each quick step.
-function loadPhoto(url, src = url) {
-  const img = $('photo');
-  hideTimer ??= setTimeout(() => {
-    img.classList.add('loading');
-    render();
-  }, SWAP_GRACE_MS);
+// Load `src` off screen and put it into `img` once it can be painted. The element may change
+// from #spare to #photo meanwhile, so which of the two it is counts only at the end.
+function loadInto(img, url, src = url) {
+  decoded.delete(img);
   const next = new Image();
   next.src = src;
   next.decode().then(() => {
     if (img.dataset.url !== url) return; // Another photo was asked for meanwhile.
+    img.src = src;
+    decoded.set(img, next);
+    if (img.classList.contains('loading')) {
+      img.classList.remove('loading');
+      playAnimation(img, 'appear');
+    }
+    if (img !== $('photo')) return;
     settleSwap();
     sharpUrl = null;
-    img.src = src;
-    img.classList.remove('loading');
     failedUrl = null;
     shown = next;
     render();
@@ -205,10 +209,29 @@ function loadPhoto(url, src = url) {
     sharpen();
   }, () => {
     if (img.dataset.url !== url) return;
+    img.classList.add('loading'); // What it still holds is an earlier photo.
+    if (img !== $('photo')) {
+      delete img.dataset.url; // Asked for again once it is the photo.
+      return;
+    }
     settleSwap();
     failedUrl = url;
     render();
   });
+}
+
+// Ask for the current photo. Until it can be painted the photo already there stays, so two
+// cached photos follow each other with no blank between them, which is what flipping back and
+// forth to compare needs. The old photo would otherwise sit under the next one's name and
+// marks, so it is hidden once the wait passes SWAP_GRACE_MS. The wait is counted from the
+// first photo asked for, not restarted by each quick step.
+function loadPhoto(url, src = url) {
+  const img = $('photo');
+  hideTimer ??= setTimeout(() => {
+    img.classList.add('loading');
+    render();
+  }, SWAP_GRACE_MS);
+  loadInto(img, url, src);
 }
 
 // A zoomed photo needs more pixels than a phone's standard preview has. The high-quality one
@@ -221,8 +244,10 @@ function sharpen() {
   if (!photo || !isZoomed(view) || previewSize() === 'hd') return;
   const { url } = img.dataset;
   // Not while the next photo is still loading: loadPhoto calls again once it shows.
-  if (hideTimer || failedUrl || url !== previewUrl(photo.id, previewSize())) return;
-  const sharp = previewUrl(photo.id, 'hd');
+  if (hideTimer || failedUrl || img.classList.contains('loading') || url !== previewUrl(photo.id, previewSize())) return;
+  // Exactly this size: offline a standard copy in its place would count as the sharp one,
+  // and it would not be asked for again once the connection is back.
+  const sharp = `${previewUrl(photo.id, 'hd')}&exact=1`;
   if (sharpUrl === sharp) return;
   sharpUrl = sharp;
   const next = new Image();
@@ -304,6 +329,7 @@ let sampler = null;
 // Exposure, lens and a histogram of the preview on screen. render() runs on every sync
 // and refresh, so the histogram is counted again only when a different bitmap is shown.
 function renderInfo(photo) {
+  if (slideTimer) return; // endSlide calls again: counting now would make the slide stutter.
   // Settings choose the parts; a tap on the panel folds all of it down to an icon.
   const wantHistogram = readPref('showHistogram', true) === true;
   const exposure = photo && readPref('showExposure', true) === true ? exposureText(photo) : '';
@@ -393,8 +419,85 @@ function drawPhoto({ dx = 0, dy = 0, animate = false } = {}) {
   // Whole pixels, so a zoomed photo at rest is not drawn between two of them.
   const x = Math.round(view.x + dx);
   const y = Math.round(view.y + dy);
-  img.style.transition = animate ? 'transform .18s ease-out' : 'none';
+  img.style.transition = animate ? `transform ${SLIDE_MS}ms ease-out` : 'none';
   img.style.transform = x || y || scale !== 1 ? `translate(${x}px, ${y}px) scale(${scale})` : '';
+  $('stage').classList.toggle('settling', animate);
+  $('stage').style.setProperty('--ride', `${Math.round(dx)}px`);
+}
+
+// A swipe moves two photos side by side: #photo and, in #spare, the one it leads to. When the
+// page turns the two elements trade their ids, so the photo that slid in is already the one on
+// screen and nothing has to be drawn a second time.
+let slideTimer = null; // Runs while the photos slide to rest after the finger has gone.
+let spareSide = 1; // The side #spare is on: 1 for the next photo, -1 for the previous one.
+
+function drawSpare(dx, animate = false) {
+  const spare = $('spare');
+  spare.style.transition = animate ? `transform ${SLIDE_MS}ms ease-out` : 'none';
+  spare.style.transform = `translate(${Math.round(dx)}px, 0)`;
+}
+
+const pageWidth = () => $('stage').clientWidth + SLIDE_GAP_PX;
+
+function dragPage(dx) {
+  const delta = dx < 0 ? 1 : -1;
+  const near = list[index + delta];
+  drawPhoto({ dx: near ? dx : dx * 0.3 }); // rubber band at the first and last photo
+  const spare = $('spare');
+  // Zoomed, only a photo that failed to load gets here, and the zoom is kept for the next one.
+  spare.hidden = !near || isZoomed(view);
+  if (spare.hidden) return;
+  spareSide = delta;
+  drawSpare(dx + delta * pageWidth());
+  const url = previewUrl(near.id, previewSize());
+  if (spare.dataset.url === url) return;
+  spare.dataset.url = url;
+  spare.classList.add('loading');
+  loadInto(spare, url);
+}
+
+function endSlide() {
+  if (!slideTimer) return;
+  clearTimeout(slideTimer);
+  slideTimer = null;
+  $('spare').hidden = true;
+  renderInfo(list[index]);
+}
+
+function slideBack() {
+  drawPhoto({ animate: true });
+  if ($('spare').hidden) return;
+  drawSpare(spareSide * pageWidth(), true);
+  clearTimeout(slideTimer);
+  slideTimer = setTimeout(endSlide, SLIDE_MS);
+}
+
+// The step counts at once and only the picture is still on its way, so a mark set during the
+// slide goes to the photo that is coming in, and a quick second flick loses nothing.
+function turnPage(delta, dx) {
+  dragPage(dx); // To where the finger left, with the right neighbour beside it.
+  const from = $('photo');
+  const to = $('spare');
+  if (to.hidden) {
+    drawPhoto();
+    go(delta);
+    return;
+  }
+  if (failedUrl) delete from.dataset.url; // Asked for again when it comes back.
+  from.id = 'spare';
+  from.alt = '';
+  to.id = 'photo';
+  settleSwap();
+  failedUrl = null;
+  sharpUrl = null;
+  shown = decoded.get(to) ?? null;
+  slideTimer = setTimeout(endSlide, SLIDE_MS);
+  go(delta);
+  drawPhoto({ dx: dx + delta * pageWidth() });
+  void to.offsetWidth; // Commits the starting point, so the marks slide in from there as well.
+  drawPhoto({ animate: true });
+  drawSpare(-delta * pageWidth(), true);
+  if (shown) warmNeighbours();
 }
 
 // Pin the corner overlays to the part of the photo that shows. offset* ignores transforms,
@@ -402,7 +505,7 @@ function drawPhoto({ dx = 0, dy = 0, animate = false } = {}) {
 function placeOverlays() {
   const img = $('photo');
   const stage = $('stage');
-  const visible = !img.hidden && img.offsetWidth > 0;
+  const visible = !img.hidden && img.naturalWidth > 0 && img.offsetWidth > 0;
   const style = getComputedStyle(stage); // Its padding is the landscape safe-area inset.
   const padLeft = parseFloat(style.paddingLeft) || 0;
   const roomWidth = stage.clientWidth - padLeft - (parseFloat(style.paddingRight) || 0);
@@ -580,20 +683,23 @@ export function initViewer(onBack) {
     const button = event.target.closest('button');
     if (button) mark(button.dataset.field, button.dataset.value);
   });
-  // loadPhoto has already shown the photo; this only moves the overlays to its new box.
-  $('photo').addEventListener('load', render);
+  for (const img of [$('photo'), $('spare')]) {
+    // loadInto has already shown the photo; this only moves the overlays to its new box.
+    img.addEventListener('load', () => {
+      if (img === $('photo')) render();
+    });
+    img.addEventListener('error', () => {
+      if (img !== $('photo')) return;
+      failedUrl = img.dataset.url;
+      render();
+    });
+  }
   new ResizeObserver(placeOverlays).observe($('stage'));
-  $('photo').addEventListener('error', () => {
-    failedUrl = $('photo').dataset.url;
-    render();
-  });
 
   const stage = $('stage');
   let start = null;
   let dragging = false;
   let lastSwipeAt = 0;
-  let slideTimer = null;
-  let pendingSlide = null; // { delta, seq, from } of the slide-out that has not completed yet.
 
   let pinch = null; // { from, view }: where two fingers started and the view they started from.
   let pan = null; // { x, y, view, moved }: one finger on a zoomed photo.
@@ -633,16 +739,6 @@ export function initViewer(onBack) {
     if (rest !== view) setView(rest, true);
   }
 
-  // Finish a step that is still sliding out so a quick second flick does not lose it.
-  function completeSlide() {
-    clearTimeout(slideTimer);
-    slideTimer = null;
-    setOffset(0);
-    const slide = pendingSlide;
-    pendingSlide = null;
-    if (slide && slide.seq === openSeq && slide.from === index) go(slide.delta);
-  }
-
   // Live hint while the finger pulls up (pick) or down (reject).
   function showPull(value, progress, armed) {
     const box = $('pull');
@@ -659,8 +755,12 @@ export function initViewer(onBack) {
     $('pull').style.opacity = '0';
   }
 
+  // The zoom is kept while a photo that did not load is passed. A swipe there still turns the
+  // page, but it sets no flag: up and down were moving the zoomed photo a moment ago.
+  const flagOf = (swipe) => (isZoomed(view) ? 0 : swipeFlag(swipe));
+
   function updatePull(dx, dy) {
-    const eligible = Boolean(list[index])
+    const eligible = Boolean(list[index]) && !isZoomed(view)
       && Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)
       && start.y >= FLAG_SWIPE_EDGE_PX && start.y <= window.innerHeight - FLAG_SWIPE_EDGE_PX;
     if (!eligible) {
@@ -669,7 +769,7 @@ export function initViewer(onBack) {
       return;
     }
     const value = dy < 0 ? 1 : -1;
-    const armed = swipeFlag({ dx, dy, startY: start.y, viewportHeight: window.innerHeight, durationMs: Date.now() - start.at }) === value;
+    const armed = flagOf({ dx, dy, startY: start.y, viewportHeight: window.innerHeight, durationMs: Date.now() - start.at }) === value;
     showPull(value, pullProgress(dy), armed);
     setOffset(0, false, Math.max(-PULL_MAX_PX, Math.min(PULL_MAX_PX, dy * PULL_FOLLOW)));
   }
@@ -715,13 +815,15 @@ export function initViewer(onBack) {
   });
 
   stage.addEventListener('touchstart', (event) => {
-    completeSlide();
+    endSlide();
+    held = false;
+    setOffset(0);
     if (followFingers(event) || event.touches.length > 1) {
       // Zooming or moving a zoomed photo; a second finger is never a swipe or a flag either.
       start = null;
       dragging = false;
       hidePull();
-      setOffset(0);
+      $('spare').hidden = true;
       return;
     }
     const touch = event.touches[0];
@@ -753,8 +855,7 @@ export function initViewer(onBack) {
       return;
     }
     hidePull();
-    const atEdge = (dx > 0 && index === 0) || (dx < 0 && index === list.length - 1);
-    setOffset(atEdge ? dx * 0.3 : dx); // rubber band at the first and last photo
+    dragPage(dx);
   }, { passive: true });
 
   stage.addEventListener('touchend', (event) => {
@@ -769,14 +870,14 @@ export function initViewer(onBack) {
       start = null; // Another finger is still down; this is not a single-finger gesture.
       dragging = false;
       hidePull();
-      setOffset(0, true);
+      slideBack();
       return;
     }
     if (!start) return;
     const touch = event.changedTouches[0];
     const dx = touch.clientX - start.x;
     const dy = touch.clientY - start.y;
-    const flag = swipeFlag({ dx, dy, startY: start.y, viewportHeight: window.innerHeight, durationMs: Date.now() - start.at });
+    const flag = flagOf({ dx, dy, startY: start.y, viewportHeight: window.innerHeight, durationMs: Date.now() - start.at });
     start = null;
     // The pull hint already showed this flag, so the central flash would only repeat it.
     const hinted = $('pull').classList.contains('armed') && Number(getComputedStyle($('pull')).opacity) > 0.5;
@@ -785,8 +886,11 @@ export function initViewer(onBack) {
       // A clearly vertical swipe sets a flag; anything else is left to the click handler.
       if (flag !== 0) {
         lastSwipeAt = Date.now();
-        setOffset(0);
+        const from = index;
         flagByGesture(flag, hinted);
+        // Moving on, the photo does not go back to the middle first only to be replaced there.
+        held = index !== from;
+        if (!held) setOffset(0, true);
       } else {
         setOffset(0, true); // let the photo settle back after a pull that was not far enough
       }
@@ -798,20 +902,19 @@ export function initViewer(onBack) {
     const target = index + delta;
     const passed = Math.abs(dx) > SWIPE_MIN_DX && Math.abs(dx) > Math.abs(dy);
     if (!passed || target < 0 || target >= list.length) {
-      setOffset(0, true);
+      slideBack();
       return;
     }
-    setOffset(-delta * stage.clientWidth, true);
-    pendingSlide = { delta, seq: openSeq, from: index };
-    slideTimer = setTimeout(completeSlide, 180);
+    turnPage(delta, dx);
   });
 
   stage.addEventListener('touchcancel', () => {
     start = null;
     dragging = false;
     hidePull();
-    setOffset(0, true);
+    slideBack();
     endZoom();
+    sharpen();
   });
   $('zoom-reset').addEventListener('click', (event) => {
     event.stopPropagation(); // It lies on the photo; the tap is not meant for that.

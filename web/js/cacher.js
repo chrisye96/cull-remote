@@ -3,7 +3,10 @@ import { runPool, COVERED_BY, sizeOf } from './cacheplan.js';
 import { readObject, writePref } from './prefs.js';
 
 export const PREVIEW_CACHE = 'lrc-previews';
-const STALL_AFTER = 5; // Give up after this many photos fail one after another.
+const STALL_AFTER = 5; // Give up after the computer was out of reach for this many photos in a row.
+// The plug-in answered that it cannot deliver this photo, for instance because its preview
+// file in Lightroom is damaged. The connection is fine, so the run goes on with the next one.
+const PHOTO_FAILED = 502;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -19,12 +22,14 @@ function visible() {
   });
 }
 
-// Fetch one preview into the cache. Resolves true when the photo is covered afterwards.
+// Fetch one preview into the cache. Resolves with 'cached' when the photo is covered
+// afterwards, 'failed' when only this photo has no preview, 'unreachable' otherwise.
 async function cacheOne(cache, photoId, size, signal) {
   for (const cachedSize of COVERED_BY[size]) {
-    if (await cache.match(previewUrl(photoId, cachedSize))) return true;
+    if (await cache.match(previewUrl(photoId, cachedSize))) return 'cached';
   }
   const url = previewUrl(photoId, size);
+  let photoFailed = false;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     await visible();
     signal.throwIfAborted();
@@ -37,15 +42,19 @@ async function cacheOne(cache, photoId, size, signal) {
         await cache.put(url, res);
         // The larger preview replaces a smaller one cached before the quality was raised.
         if (size === 'hd') await cache.delete(previewUrl(photoId, 'std'));
-        return true;
+        return 'cached';
       }
-      if (!standIn && res.status < 500) return false; // This photo has no preview; retrying will not help.
+      if (!standIn && res.status < 500) return 'failed'; // This photo has no preview; retrying will not help.
+      if (res.status === PHOTO_FAILED) {
+        if (photoFailed) return 'failed'; // Asked again once, in case it was a passing fault.
+        photoFailed = true;
+      }
     } catch (e) {
       if (signal.aborted || e.name === 'QuotaExceededError') throw e;
     }
     await sleep(1000 * (attempt + 1));
   }
-  return false;
+  return 'unreachable';
 }
 
 // Download previews for `photos`. Already cached ones are skipped, so a second run
@@ -60,18 +69,15 @@ export async function cachePhotos(photos, size, { signal, concurrency = 3, onPro
   }
   let cached = 0;
   let failed = 0;
-  let failedInARow = 0;
+  let unreachableInARow = 0;
   try {
     await runPool(photos, concurrency, async (photo) => {
-      if (await cacheOne(cache, photo.id, size, signal)) {
-        cached += 1;
-        failedInARow = 0;
-      } else {
-        failed += 1;
-        failedInARow += 1;
-      }
+      const outcome = await cacheOne(cache, photo.id, size, signal);
+      if (outcome === 'cached') cached += 1;
+      else failed += 1;
+      unreachableInARow = outcome === 'unreachable' ? unreachableInARow + 1 : 0;
       onProgress({ cached, failed });
-      if (failedInARow >= STALL_AFTER) throw new Error('stalled');
+      if (unreachableInARow >= STALL_AFTER) throw new Error('stalled');
     });
   } finally {
     lock?.release().catch(() => {});
