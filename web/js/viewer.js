@@ -222,7 +222,9 @@ function sharpen() {
   const { url } = img.dataset;
   // Not while the next photo is still loading: loadPhoto calls again once it shows.
   if (hideTimer || failedUrl || url !== previewUrl(photo.id, previewSize())) return;
-  const sharp = previewUrl(photo.id, 'hd');
+  // Exactly this size: offline a standard copy in its place would count as the sharp one,
+  // and it would not be asked for again once the connection is back.
+  const sharp = `${previewUrl(photo.id, 'hd')}&exact=1`;
   if (sharpUrl === sharp) return;
   sharpUrl = sharp;
   const next = new Image();
@@ -659,8 +661,12 @@ export function initViewer(onBack) {
     $('pull').style.opacity = '0';
   }
 
+  // The zoom is kept while a photo that did not load is passed. A swipe there still turns the
+  // page, but it sets no flag: up and down were moving the zoomed photo a moment ago.
+  const flagOf = (swipe) => (isZoomed(view) ? 0 : swipeFlag(swipe));
+
   function updatePull(dx, dy) {
-    const eligible = Boolean(list[index])
+    const eligible = Boolean(list[index]) && !isZoomed(view)
       && Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)
       && start.y >= FLAG_SWIPE_EDGE_PX && start.y <= window.innerHeight - FLAG_SWIPE_EDGE_PX;
     if (!eligible) {
@@ -669,7 +675,7 @@ export function initViewer(onBack) {
       return;
     }
     const value = dy < 0 ? 1 : -1;
-    const armed = swipeFlag({ dx, dy, startY: start.y, viewportHeight: window.innerHeight, durationMs: Date.now() - start.at }) === value;
+    const armed = flagOf({ dx, dy, startY: start.y, viewportHeight: window.innerHeight, durationMs: Date.now() - start.at }) === value;
     showPull(value, pullProgress(dy), armed);
     setOffset(0, false, Math.max(-PULL_MAX_PX, Math.min(PULL_MAX_PX, dy * PULL_FOLLOW)));
   }
@@ -776,7 +782,7 @@ export function initViewer(onBack) {
     const touch = event.changedTouches[0];
     const dx = touch.clientX - start.x;
     const dy = touch.clientY - start.y;
-    const flag = swipeFlag({ dx, dy, startY: start.y, viewportHeight: window.innerHeight, durationMs: Date.now() - start.at });
+    const flag = flagOf({ dx, dy, startY: start.y, viewportHeight: window.innerHeight, durationMs: Date.now() - start.at });
     start = null;
     // The pull hint already showed this flag, so the central flash would only repeat it.
     const hinted = $('pull').classList.contains('armed') && Number(getComputedStyle($('pull')).opacity) > 0.5;
@@ -812,6 +818,7 @@ export function initViewer(onBack) {
     hidePull();
     setOffset(0, true);
     endZoom();
+    sharpen();
   });
   $('zoom-reset').addEventListener('click', (event) => {
     event.stopPropagation(); // It lies on the photo; the tap is not meant for that.

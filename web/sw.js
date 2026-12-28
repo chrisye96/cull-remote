@@ -58,6 +58,8 @@ async function shell(path) {
 async function preview(request) {
   const url = new URL(request.url);
   url.searchParams.delete('retry');
+  const exact = url.searchParams.has('exact'); // No other size will do.
+  url.searchParams.delete('exact');
   const wantsStd = url.searchParams.get('size') === 'std';
   const other = new URL(url);
   other.searchParams.set('size', wantsStd ? 'hd' : 'std');
@@ -68,6 +70,7 @@ async function preview(request) {
   try {
     return await fetch(request, { signal: AbortSignal.timeout(PREVIEW_WAIT_MS) });
   } catch {
+    if (exact) return Response.error();
     // No connection: another cached size of this photo is better than nothing. Thumbnails
     // are never cached themselves, so offline the grid is drawn from these.
     for (const size of ['std', 'hd']) {
